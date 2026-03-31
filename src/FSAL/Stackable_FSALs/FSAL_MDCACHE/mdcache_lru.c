@@ -646,12 +646,18 @@ static inline void mdcache_lru_clean(mdcache_entry_t *entry)
 	if (entry->obj_handle.type == DIRECTORY)
 		PTHREAD_SPIN_destroy(&entry->fsobj.fsdir.fsd_spin);
 
-	/*  Decrement atomically. The drain polls cleanup_pending with
+	/* Decrement atomically. The drain polls cleanup_pending with
 	 * nanosleep; no condvar or signal needed.*/
 	if (entry->cleanup_export != NULL) {
 		struct mdcache_fsal_export *cleanup_exp = entry->cleanup_export;
 
 		entry->cleanup_export = NULL;
+		LogFullDebug(COMPONENT_MDCACHE_LRU,
+			     "export_cleanup_done entry=%p export_id=%" PRIu16
+			     " cleanup_pending(before)=%d",
+			     entry, cleanup_exp->mfe_exp.export_id,
+			     atomic_fetch_int32_t(
+				     &cleanup_exp->cleanup_pending));
 		atomic_dec_int32_t(&cleanup_exp->cleanup_pending);
 	}
 }
@@ -1845,6 +1851,27 @@ void _mdcache_lru_ref(mdcache_entry_t *entry, uint32_t flags, const char *func,
 		/* Move into ACTIVE queue or adjust to MRU */
 		make_active_lru(entry);
 	}
+
+	/* Narrow debug for export-drain hangs: only entries tracked for cleanup. */
+	if (unlikely(entry->cleanup_export != NULL ||
+		     entry->lru.qid == LRU_ENTRY_CLEANUP)) {
+		LogDebug(
+			COMPONENT_MDCACHE_LRU,
+			"lru_ref entry=%p handle=%p flags=0x%x qid=%d refcnt=%d active_refcnt=%d caller=%s:%d cleanup_export_id=%" PRIu16
+			" cleanup_pending=%d",
+			entry, &entry->obj_handle, flags, entry->lru.qid,
+			atomic_fetch_int32_t(&entry->lru.refcnt),
+			atomic_fetch_int32_t(&entry->lru.active_refcnt), func,
+			line,
+			entry->cleanup_export
+				? entry->cleanup_export->mfe_exp.export_id
+				: 0,
+			entry->cleanup_export
+				? atomic_fetch_int32_t(
+					  &entry->cleanup_export
+						   ->cleanup_pending)
+				: 0);
+	}
 }
 
 /**
@@ -1915,6 +1942,24 @@ bool _mdcache_lru_unref(mdcache_entry_t *entry, uint32_t flags,
 		mdcache, mdc_lru_ref, TRACE_DEBUG,
 		"lru unref. handle: {}, sub handle: {}, refcnt: {}, active_refcnt: {}",
 		&entry->obj_handle, entry->sub_handle, refcnt, active_refcnt);
+
+	if (unlikely(entry->cleanup_export != NULL ||
+		     entry->lru.qid == LRU_ENTRY_CLEANUP)) {
+		LogDebug(
+			COMPONENT_MDCACHE_LRU,
+			"lru_unref(pre) entry=%p handle=%p flags=0x%x qid=%d refcnt=%d active_refcnt=%d caller=%s:%d cleanup_export_id=%" PRIu16
+			" cleanup_pending=%d",
+			entry, &entry->obj_handle, flags, entry->lru.qid,
+			refcnt, active_refcnt, func, line,
+			entry->cleanup_export
+				? entry->cleanup_export->mfe_exp.export_id
+				: 0,
+			entry->cleanup_export
+				? atomic_fetch_int32_t(
+					  &entry->cleanup_export
+						   ->cleanup_pending)
+				: 0);
+	}
 
 	/* Each active reference is in addition to a normal reference. This
 	 * allows the possibility of the final reference to an entry being an
